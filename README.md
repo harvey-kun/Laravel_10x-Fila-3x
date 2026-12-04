@@ -5,3 +5,5 @@ extension=zip
 extension=intl
 extension=fileinfo
 extension=mbstring
+
+app-name 
