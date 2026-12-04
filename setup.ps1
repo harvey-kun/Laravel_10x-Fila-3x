@@ -33,8 +33,8 @@ try {
     php artisan key:generate --ansi; Check 'key:generate'
 
     # ---------- 2. Filament 3 + export packages ----------
-    composer require filament/filament:^3.2 -W --prefer-dist --no-interaction; Check 'filament'
-    composer require maatwebsite/excel:^3.1 barryvdh/laravel-dompdf:^2.2 -W --prefer-dist --no-interaction; Check 'excel/pdf packages'
+    composer require "filament/filament:3.*" -W --prefer-dist --no-interaction; Check 'filament'
+    composer require "maatwebsite/excel:3.1.*" "barryvdh/laravel-dompdf:2.*" -W --prefer-dist --no-interaction; Check 'excel/pdf packages'
     php artisan filament:install --panels --no-interaction; Check 'filament:install'
 
     # ---------- 3. .env + database + timezone ----------
