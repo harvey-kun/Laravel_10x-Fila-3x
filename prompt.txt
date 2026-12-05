@@ -1,0 +1,60 @@
+You are working on an EXISTING Laravel 10 project with Filament 3.3.37 already installed.
+
+STRICT RULES
+- DO NOT upgrade or change the versions of Laravel (10.x) or Filament (3.3.37). Do not run composer update on them.
+- Only add packages that are compatible with Laravel 10 and Filament 3.x.
+- Use Filament 3 syntax only (Forms\Components, Tables\Columns, Tables\Actions, RelationManagers). No Filament 4 syntax.
+- Generate complete, working code for every file, with file paths, plus the exact artisan/composer commands to run, in order.
+
+PACKAGES TO INSTALL
+- barryvdh/laravel-dompdf (PDF printing)
+- pxlrbt/filament-excel ^2.x (Excel export, compatible with Filament 3)
+
+TASKS
+
+1) USER RESOURCE
+- Resource: UserResource (model App\Models\User, already exists)
+- Fields: id, name, email, password
+- Form: name (required), email (required, unique, email), password (required on create only, hashed with Hash::make, optional on edit, dehydrated only when filled)
+- Table: id, name, email (searchable, sortable)
+- Actions: Edit, Delete; bulk delete
+
+2) STUDENT MODEL + RESOURCE
+- Create a model, migration, factory, and Filament resource for Student
+- Columns: id, lastname, firstname, mi (middle initial, max 2 chars, nullable), course
+- Form: lastname (required), firstname (required), mi (maxLength 2), course (required)
+- Table: id, lastname, firstname, mi, course (searchable, sortable)
+
+3) SUBJECT MODEL + RESOURCE
+- Create a model, migration, factory, and Filament resource for Subject
+- Columns: id, subject_code (unique), description, units (integer), hours (integer), time (string, e.g. "8:00 AM - 9:30 AM"), day (Select: Monday–Saturday, or combos such as MWF / TTh), room
+- Form and Table with all fields, searchable and sortable where it makes sense
+
+4) RELATIONSHIP (Many-to-Many: Students <-> Subjects)
+- Create the pivot migration student_subject (student_id, subject_id, timestamps, unique composite key, cascade on delete)
+- Student model: subjects(): BelongsToMany
+- Subject model: students(): BelongsToMany
+- In StudentResource, create a SubjectsRelationManager that:
+  - lists the attached subjects (subject_code, description, units, hours, time, day, room)
+  - has AttachAction (with a searchable select by subject_code/description, preloaded, multiple allowed) and DetachAction + DetachBulkAction
+- Optionally add a StudentsRelationManager in SubjectResource to show enrolled students
+
+5) PRINT TO PDF + EXPORT TO EXCEL (on every resource)
+- UserResource list page: header actions "Print PDF" and "Export Excel"
+- StudentResource list page: header actions "Print PDF" and "Export Excel"
+- SubjectResource list page: header actions "Print PDF" and "Export Excel"
+- Inside the Student's SubjectsRelationManager (the attached subjects table): header actions "Print PDF" and "Export Excel" that export ONLY the subjects attached to that student
+- PDF: use dompdf with a Blade view per resource (clean table, title, date printed, page numbers), streamed/downloaded through a controller or Action. Never include the password field in the user export.
+- Excel: use pxlrbt ExportAction / ExportBulkAction (or Maatwebsite Excel exports classes) with proper headings.
+
+OUTPUT FORMAT
+1. Composer commands
+2. Migrations (users change if needed, students, subjects, student_subject)
+3. Models
+4. Filament resources, pages, and relation managers (full code)
+5. PDF Blade views + controller/routes
+6. Excel export classes (if used)
+7. Final commands: php artisan migrate, php artisan optimize:clear
+8. A short testing checklist
+
+Double-check that every class, namespace, and method exists in Filament 3.3.x and Laravel 10 before using it.
