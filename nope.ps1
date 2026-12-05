@@ -209,7 +209,13 @@ function askSpec(): array
             }
         }
     }
-    return ['panels' => $panels, 'links' => $links];
+    $charts = false;
+    if ($links) {
+        out();
+        out('=== Dashboard ===');
+        $charts = yes('Show graphs (bar and pie charts) on the dashboard?', true);
+    }
+    return ['panels' => $panels, 'links' => $links, 'charts' => $charts];
 }
 
 // ------------------------------------------------------------ build
@@ -807,7 +813,7 @@ class TotalsOverview extends StatsOverviewWidget
 }
 PHP, ['__STATS__' => implode("\n            ", $stats)]));
 
-    foreach ($spec['links'] as $k => $l) {
+    foreach ($spec['charts'] ? $spec['links'] : [] as $k => $l) {
         $A = $P[$l['a']]; $B = $P[$l['b']];
         $AM = studly($A['one']); $BM = studly($B['one']);
         $vars = ['__A__' => $AM, '__B__' => $BM, '__RELA__' => lcfirst(studly($A['many'])), '__RELB__' => lcfirst(studly($B['many'])),
@@ -910,6 +916,7 @@ if ($mode === 'ask') {
         out('=== Summary ===');
         foreach ($spec['panels'] as $p) out(' * ' . words($p['many']) . ': ' . implode(', ', array_column($p['fields'], 'label')));
         foreach ($spec['links'] as $l) out(' * ' . words($spec['panels'][$l['a']]['many']) . ' <-> ' . words($spec['panels'][$l['b']]['many']));
+        out(' * Dashboard graphs: ' . ($spec['charts'] ? 'ON' : 'OFF'));
     } while (!yes('Is this correct? (n = answer again)', true));
     file_put_contents($file, json_encode($spec, JSON_PRETTY_PRINT));
 } elseif ($mode === 'build') {
