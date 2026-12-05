@@ -1,6 +1,6 @@
 # ============================================================
-# Laravel 10 + Filament 3 : Students <-> Subjects (many-to-many)
-# Run with:  powershell -ExecutionPolicy Bypass -File .\setup.ps1
+# Laravel 10 + Filament 3 : flexible panel generator (many-to-many)
+# Run with:  powershell -ExecutionPolicy Bypass -File .\flexible-setup.ps1
 # Requirements: XAMPP MySQL running, composer + php in PATH
 # ============================================================
 $ErrorActionPreference = 'Continue'
@@ -57,51 +57,226 @@ function Write-File($path, $content) {
     [System.IO.File]::WriteAllText($full, $content, (New-Object System.Text.UTF8Encoding($false)))
 }
 
-try {
-    if (-not (Test-Path $mysql)) { throw "mysql.exe not found at: $mysql" }
-    if ($dbName -notmatch '^\w+$') { throw "Database name may only contain letters, numbers and underscores." }
+# ---------- Panel generator (PHP) ----------
+$generator = @'
+<?php
+// Usage:  php gen.php ask spec.json   (questions)
+//         php gen.php build spec.json (run inside the Laravel folder)
 
-    # ---------- 0. PHP extension pre-check (maatwebsite/excel + filament need these) ----------
-    $mods = php -m
-    foreach ($m in 'gd', 'zip', 'intl', 'fileinfo', 'mbstring') {
-        if ($mods -notcontains $m) { throw "PHP extension '$m' is missing. Enable it in E:\School\xampp\php\php.ini (remove the ';' before extension=$m), restart, and re-run." }
+const TYPES = ['text', 'textarea', 'number', 'decimal', 'date', 'yesno', 'email', 'select'];
+
+function out(string $s = ''): void { echo $s . PHP_EOL; }
+
+function ask(string $q, string $default = ''): string
+{
+    echo $q . ($default !== '' ? " [$default]" : '') . ': ';
+    $line = fgets(STDIN);
+    if ($line === false) { fwrite(STDERR, "\nInput closed. Cancelled.\n"); exit(1); }
+    $line = trim($line);
+    return $line === '' ? $default : $line;
+}
+
+function yes(string $q, bool $default = false): bool
+{
+    $a = strtolower(ask($q . ($default ? ' (Y/n)' : ' (y/N)')));
+    return $a === '' ? $default : $a[0] === 'y';
+}
+
+function number(string $q, int $min, int $max, string $default = ''): int
+{
+    while (true) {
+        $a = ask($q, $default);
+        if (ctype_digit($a) && $a >= $min && $a <= $max) return (int) $a;
+        out("  Please type a number from $min to $max.");
+    }
+}
+
+function snake(string $s): string
+{
+    $s = preg_replace('/([a-z])([A-Z])/', '$1_$2', trim($s));
+    return trim(preg_replace('/[^a-z0-9]+/', '_', strtolower($s)), '_');
+}
+function studly(string $s): string { return str_replace(' ', '', ucwords(str_replace('_', ' ', $s))); }
+function words(string $s): string { return ucwords(str_replace('_', ' ', $s)); }
+function validName(string $s, int $max): bool
+{
+    // every word must start with a letter
+    return strlen($s) <= $max && preg_match('/^[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*$/', $s) === 1;
+}
+function plural(string $w): string
+{
+    if (preg_match('/[^aeiou]y$/i', $w)) return substr($w, 0, -1) . 'ies';
+    if (preg_match('/(s|x|z|ch|sh)$/i', $w)) return $w . 'es';
+    return $w . 's';
+}
+
+function askField(int $n, array $used): array
+{
+    out("  Field #$n");
+    $reserved = ['id', 'created_at', 'updated_at', 'display_name', 'exists', 'incrementing', 'timestamps'];
+    while (true) {
+        $label = ask('    Field name (e.g. First Name)');
+        $name = snake($label);
+        if (!validName($name, 40)) out('    Use letters/numbers; each word must start with a letter (max 40).');
+        elseif (in_array($name, $reserved, true) || isset($used[$name])) out('    That name is reserved or already used.');
+        else break;
+    }
+    out('    Types: 1=text 2=long text 3=whole number 4=decimal 5=date 6=yes/no 7=email 8=dropdown');
+    $type = TYPES[number('    Type', 1, 8, '1') - 1];
+    $f = ['name' => $name, 'label' => preg_match('/[A-Z]/', $label) ? $label : words($name), 'type' => $type,
+          'required' => false, 'unique' => false, 'options' => []];
+    if ($type === 'select') {
+        do {
+            $f['options'] = array_values(array_unique(array_filter(array_map('trim', explode(',', ask('    Choices, separated by commas'))), 'strlen')));
+        } while (!$f['options']);
+    }
+    if ($type !== 'yesno') $f['required'] = yes('    Required?', true);
+    if (in_array($type, ['text', 'number', 'email'], true)) $f['unique'] = yes('    Must be unique?');
+    return $f;
+}
+
+function askSpec(): array
+{
+    out();
+    out('=== Build your panels (sidebar menus) ===');
+    $count = number('How many panels?', 1, 15, '2');
+    $panels = [];
+    $badClass = ['user', 'class', 'resource', 'model', 'form', 'forms', 'table', 'tables', 'page', 'pages', 'action', 'actions',
+        'list', 'array', 'function', 'return', 'new', 'public', 'private', 'static', 'default', 'switch', 'case', 'echo', 'print',
+        'abstract', 'interface', 'trait', 'enum', 'parent', 'self', 'object', 'string', 'int', 'float', 'bool', 'true', 'false',
+        'null', 'match', 'fn', 'for', 'foreach', 'if', 'else', 'while', 'do', 'use', 'namespace', 'const', 'var', 'global', 'include',
+        'require', 'empty', 'isset', 'unset', 'eval', 'exit', 'die', 'try', 'catch', 'throw', 'final', 'finally', 'clone', 'goto',
+        'extends', 'implements', 'instanceof', 'insteadof', 'yield', 'readonly', 'iterable', 'mixed', 'never', 'void', 'callable',
+        'declare', 'continue', 'break', 'and', 'or', 'xor', 'protected', 'has_factory', 'belongs_to_many', 'attribute', 'relation', 'touch'];
+    $badTable = ['users', 'migrations', 'failed_jobs', 'password_reset_tokens', 'personal_access_tokens'];
+
+    for ($i = 1; $i <= $count; $i++) {
+        out();
+        out("--- Panel $i of $count ---");
+        while (true) {
+            $one = snake(ask('Panel name, SINGULAR (e.g. Student)'));
+            if (!validName($one, 25) || in_array($one, $badClass, true)) { out('  Invalid or reserved name (for "Class" try "Classroom"; for "User" try "Member").'); continue; }
+            $many = snake(ask('Plural name', words(plural($one))));
+            if (!validName($many, 30) || in_array($many, $badTable, true)) { out('  Invalid or reserved plural.'); continue; }
+            $clash = false;
+            foreach ($panels as $p) if ($p['one'] === $one || $p['many'] === $many) $clash = true;
+            if ($clash) { out('  You already have a panel with that name.'); continue; }
+            break;
+        }
+        $n = number('How many fields to fill up in ' . words($one) . '?', 1, 30);
+        $fields = [];
+        for ($j = 1; $j <= $n; $j++) {
+            $f = askField($j, $fields);
+            $fields[$f['name']] = $f;
+        }
+        $fields = array_values($fields);
+        $usable = array_values(array_filter($fields, fn ($f) => !in_array($f['type'], ['textarea', 'date', 'yesno'], true)));
+        $title = [];
+        if ($usable) {
+            out('  Which field(s) identify one record? (used in dropdowns, charts, reports)');
+            foreach ($usable as $k => $f) out('    ' . ($k + 1) . '. ' . $f['label']);
+            while (!$title) {
+                foreach (explode(',', ask('  Numbers, e.g. 1 or 1,2,3', '1')) as $x) {
+                    $x = (int) trim($x);
+                    if (isset($usable[$x - 1])) $title[] = $usable[$x - 1]['name'];
+                }
+                $title = array_values(array_unique($title));
+            }
+        }
+        $panels[] = ['one' => $one, 'many' => $many, 'fields' => $fields, 'title' => $title];
     }
 
-    # ---------- 1. Laravel 10 ----------
-    if (Test-Path $appName) {
-        $confirm = Read-Host "Folder '$appName' already exists and will be DELETED. Continue? (y/N)"
-        if ($confirm -notmatch '^[yY]') { throw "Cancelled. Nothing was changed." }
-        Remove-Item -Recurse -Force $appName
+    $links = [];
+    if ($count > 1) {
+        out();
+        out('=== Relationships (many-to-many, with Attach / Detach) ===');
+        for ($a = 0; $a < $count; $a++) {
+            for ($b = $a + 1; $b < $count; $b++) {
+                $A = $panels[$a]; $B = $panels[$b];
+                if (!yes('Connect ' . words($A['many']) . ' <-> ' . words($B['many']) . '?', $count === 2)) continue;
+                $pair = [$A['one'], $B['one']];
+                sort($pair);
+                $pivot = implode('_', $pair);
+                $names = fn ($p) => array_column($p['fields'], 'name');
+                $bad = array_intersect($names($A), [$B['many'], $B['many'] . '_count'])
+                    || array_intersect($names($B), [$A['many'], $A['many'] . '_count'])
+                    || in_array($pivot, array_column($panels, 'many'), true)
+                    || in_array($pivot, array_column($links, 'pivot'), true);
+                if ($bad) { out('  Skipped: a field or panel name clashes with this connection.'); continue; }
+                $links[] = ['a' => $a, 'b' => $b, 'pivot' => $pivot,
+                    'titleInA' => ask('  List title shown inside a ' . words($A['one']), words($B['many'])),
+                    'titleInB' => ask('  List title shown inside a ' . words($B['one']), words($A['many']))];
+            }
+        }
     }
-    composer create-project "laravel/laravel:^10.0" $appName --no-interaction --prefer-dist --no-scripts; Check 'create-project'
-    Set-Location $appName
-    composer config --no-interaction audit.block-insecure false
-    composer install --no-interaction --prefer-dist; Check 'composer install'
-    if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-    php artisan key:generate --ansi; Check 'key:generate'
+    return ['panels' => $panels, 'links' => $links];
+}
 
-    # ---------- 2. Filament 3 + export packages ----------
-    composer require "filament/filament:3.*" -W --prefer-dist --no-interaction; Check 'filament'
-    composer require "maatwebsite/excel:3.1.*" "barryvdh/laravel-dompdf:2.*" -W --prefer-dist --no-interaction; Check 'excel/pdf packages'
-    php artisan filament:install --panels --no-interaction; Check 'filament:install'
+// ------------------------------------------------------------ build
 
-    # ---------- 3. .env + database + timezone ----------
-    $envLines = Get-Content .env | ForEach-Object {
-        $_ -replace '^#?\s*DB_CONNECTION=.*', 'DB_CONNECTION=mysql' `
-           -replace '^#?\s*DB_DATABASE=.*', "DB_DATABASE=$dbName" `
-           -replace '^#?\s*DB_USERNAME=.*', 'DB_USERNAME=root' `
-           -replace '^#?\s*DB_PASSWORD=.*', 'DB_PASSWORD='
+function q($v): string { return var_export($v, true); }
+
+function put(string $path, string $content): void
+{
+    $dir = dirname($path);
+    if (!is_dir($dir)) mkdir($dir, 0777, true);
+    file_put_contents($path, $content);
+}
+
+function fill(string $tpl, array $vars): string { return strtr($tpl, $vars) . "\n"; }
+
+// relations of panel $i: list of [other panel index, tab title]
+function relationsOf(array $spec, int $i): array
+{
+    $r = [];
+    foreach ($spec['links'] as $l) {
+        if ($l['a'] === $i) $r[] = ['other' => $l['b'], 'pivot' => $l['pivot'], 'title' => $l['titleInA']];
+        if ($l['b'] === $i) $r[] = ['other' => $l['a'], 'pivot' => $l['pivot'], 'title' => $l['titleInB']];
     }
-    if (-not ($envLines -match '^DB_DATABASE=')) { $envLines += "DB_DATABASE=$dbName" }
-    $envLines | Set-Content .env
-    & $mysql -u root -e "CREATE DATABASE IF NOT EXISTS $dbName;"; Check 'create database'
+    return $r;
+}
 
-    $cfg = [System.IO.File]::ReadAllText((Join-Path (Get-Location).Path 'config\app.php'))
-    $cfg = $cfg -replace "'timezone' => 'UTC'", "'timezone' => 'Asia/Manila'"
-    Write-File 'config\app.php' $cfg
+function columns(array $p): string
+{
+    $out = [];
+    foreach ($p['fields'] as $f) {
+        $n = q($f['name']); $l = q($f['label']);
+        $out[] = match ($f['type']) {
+            'yesno' => "Tables\\Columns\\IconColumn::make($n)->label($l)->boolean()->sortable(),",
+            'textarea' => "Tables\\Columns\\TextColumn::make($n)->label($l)->limit(40)->searchable(),",
+            'date' => "Tables\\Columns\\TextColumn::make($n)->label($l)->date()->sortable(),",
+            default => "Tables\\Columns\\TextColumn::make($n)->label($l)->searchable()->sortable(),",
+        };
+    }
+    return implode("\n                ", $out);
+}
 
-    # ---------- 4. Migrations ----------
-    Write-File 'database\migrations\2026_12_04_000001_create_students_table.php' @'
+function formFields(array $p): string
+{
+    $out = [];
+    foreach ($p['fields'] as $f) {
+        $n = q($f['name']);
+        $c = match ($f['type']) {
+            'textarea' => "Forms\\Components\\Textarea::make($n)->rows(4)->columnSpanFull()",
+            'number' => "Forms\\Components\\TextInput::make($n)->numeric()->integer()",
+            'decimal' => "Forms\\Components\\TextInput::make($n)->numeric()",
+            'date' => "Forms\\Components\\DatePicker::make($n)",
+            'yesno' => "Forms\\Components\\Toggle::make($n)",
+            'email' => "Forms\\Components\\TextInput::make($n)->email()->maxLength(255)",
+            'select' => "Forms\\Components\\Select::make($n)->options(" . str_replace("\n", ' ', q(array_combine($f['options'], $f['options']))) . ')',
+            default => "Forms\\Components\\TextInput::make($n)->maxLength(255)",
+        };
+        $c .= '->label(' . q($f['label']) . ')';
+        if ($f['required']) $c .= '->required()';
+        if ($f['unique']) $c .= '->unique(ignoreRecord: true)';
+        $out[] = $c . ',';
+    }
+    return implode("\n            ", $out);
+}
+
+function migration(string $table, array $lines): string
+{
+    return fill(<<<'PHP'
 <?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -111,78 +286,79 @@ use Illuminate\Support\Facades\Schema;
 return new class extends Migration {
     public function up(): void
     {
-        Schema::create('students', function (Blueprint $table) {
-            $table->id();
-            $table->string('first_name');
-            $table->string('middle_name')->nullable();
-            $table->string('last_name');
-            $table->string('program');
-            $table->timestamps();
+        Schema::create('__T__', function (Blueprint $table) {
+            __L__
         });
     }
 
     public function down(): void
     {
-        Schema::dropIfExists('students');
+        Schema::dropIfExists('__T__');
     }
 };
-'@
+PHP, ['__T__' => $table, '__L__' => implode("\n            ", $lines)]);
+}
 
-    Write-File 'database\migrations\2026_12_04_000002_create_subjects_table.php' @'
-<?php
+function build(array $spec): void
+{
+    $P = $spec['panels'];
+    $seq = 0;
+    $mig = function (string $table, array $lines) use (&$seq) {
+        put(sprintf('database/migrations/2026_12_05_%06d_create_%s_table.php', ++$seq, $table), migration($table, $lines));
+    };
 
-use Illuminate\Database\Migrations\Migration;
-use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Schema;
-
-return new class extends Migration {
-    public function up(): void
-    {
-        Schema::create('subjects', function (Blueprint $table) {
-            $table->id();
-            $table->string('name');
-            $table->string('code')->unique();
-            $table->string('duration');
-            $table->text('description')->nullable();
-            $table->timestamps();
-        });
+    foreach ($P as $p) {
+        $lines = ['$table->id();'];
+        foreach ($p['fields'] as $f) {
+            $method = ['text' => 'string', 'textarea' => 'text', 'number' => 'bigInteger', 'decimal' => 'decimal',
+                       'date' => 'date', 'yesno' => 'boolean', 'email' => 'string', 'select' => 'string'][$f['type']];
+            $c = "\$table->$method(" . q($f['name']) . ($f['type'] === 'decimal' ? ', 12, 2' : '') . ')';
+            if ($f['type'] === 'yesno') $c .= '->default(false)';
+            elseif (!$f['required']) $c .= '->nullable()';
+            if ($f['unique']) $c .= '->unique(' . q('u_' . $f['name']) . ')';
+            $lines[] = $c . ';';
+        }
+        $lines[] = '$table->timestamps();';
+        $mig($p['many'], $lines);
     }
 
-    public function down(): void
-    {
-        Schema::dropIfExists('subjects');
-    }
-};
-'@
-
-    Write-File 'database\migrations\2026_12_04_000003_create_student_subject_table.php' @'
-<?php
-
-use Illuminate\Database\Migrations\Migration;
-use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Schema;
-
-return new class extends Migration {
-    public function up(): void
-    {
-        Schema::create('student_subject', function (Blueprint $table) {
-            $table->id();
-            $table->foreignId('student_id')->constrained()->cascadeOnDelete();
-            $table->foreignId('subject_id')->constrained()->cascadeOnDelete();
-            $table->timestamps();
-            $table->unique(['student_id', 'subject_id']);
-        });
+    foreach ($spec['links'] as $k => $l) {
+        $A = $P[$l['a']]; $B = $P[$l['b']];
+        $lines = ['$table->id();'];
+        foreach ([[$A, 'a'], [$B, 'b']] as [$x, $s]) {
+            $lines[] = "\$table->unsignedBigInteger('{$x['one']}_id');";
+            $lines[] = "\$table->foreign('{$x['one']}_id', 'link{$k}_{$s}_fk')->references('id')->on('{$x['many']}')->cascadeOnDelete();";
+        }
+        $lines[] = '$table->timestamps();';
+        $lines[] = "\$table->unique(['{$A['one']}_id', '{$B['one']}_id'], 'link{$k}_unique');";
+        $mig($l['pivot'], $lines);
     }
 
-    public function down(): void
-    {
-        Schema::dropIfExists('student_subject');
-    }
-};
-'@
+    $config = [];
+    foreach ($P as $i => $p) {
+        $Model = studly($p['one']);
+        $Many = studly($p['many']);
+        $rels = relationsOf($spec, $i);
 
-    # ---------- 5. Models ----------
-    Write-File 'app\Models\Student.php' @'
+        // ---- model
+        $methods = '';
+        foreach ($rels as $r) {
+            $o = $P[$r['other']];
+            $methods .= fill(<<<'PHP'
+
+    public function __METHOD__(): BelongsToMany
+    {
+        return $this->belongsToMany(__OTHER__::class, '__PIVOT__', '__MINE___id', '__THEIRS___id')->withTimestamps();
+    }
+PHP, ['__METHOD__' => lcfirst(studly($o['many'])), '__OTHER__' => studly($o['one']), '__PIVOT__' => $r['pivot'], '__MINE__' => $p['one'], '__THEIRS__' => $o['one']]);
+        }
+        $casts = [];
+        foreach ($p['fields'] as $f) {
+            if ($f['type'] === 'date') $casts[$f['name']] = 'date';
+            if ($f['type'] === 'yesno') $casts[$f['name']] = 'boolean';
+        }
+        $parts = implode(', ', array_map(fn ($t) => "\$this->$t", $p['title']));
+        put("app/Models/$Model.php", fill(<<<'PHP'
 <?php
 
 namespace App\Models;
@@ -191,48 +367,232 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 
-class Student extends Model
+class __MODEL__ extends Model
 {
     use HasFactory;
 
-    protected $fillable = ['first_name', 'middle_name', 'last_name', 'program'];
+    protected $table = '__TABLE__';
 
-    public function subjects(): BelongsToMany
+    protected $fillable = [__FILLABLE__];
+
+    protected $casts = __CASTS__;
+
+    public function getDisplayNameAttribute(): string
     {
-        return $this->belongsToMany(Subject::class, 'student_subject')->withTimestamps();
-    }
+        $name = implode(' ', array_filter([__PARTS__], fn ($v) => filled($v)));
 
-    public function getFullNameAttribute(): string
-    {
-        return trim($this->first_name . ' ' . $this->middle_name . ' ' . $this->last_name);
+        return $name !== '' ? $name : '__LABEL__ #' . $this->id;
     }
-}
-'@
+__METHODS__}
+PHP, ['__MODEL__' => $Model, '__TABLE__' => $p['many'], '__FILLABLE__' => implode(', ', array_map(fn ($f) => q($f['name']), $p['fields'])),
+      '__CASTS__' => str_replace("\n", ' ', q($casts)), '__PARTS__' => $parts, '__LABEL__' => words($p['one']), '__METHODS__' => $methods]));
 
-    Write-File 'app\Models\Subject.php' @'
+        // ---- resource
+        $counts = '';
+        $managers = [];
+        foreach ($rels as $r) {
+            $o = $P[$r['other']];
+            $counts .= "\n                Tables\\Columns\\TextColumn::make('{$o['many']}_count')->counts('" . lcfirst(studly($o['many'])) . "')->label(" . q(words($o['many'])) . ")->badge()->sortable(),";
+            $managers[] = 'RelationManagers\\' . studly($o['many']) . 'RelationManager::class,';
+        }
+        $base = "app/Filament/Resources/{$Model}Resource";
+        $common = ['__MODEL__' => $Model, '__MANY__' => $Many, '__KEY__' => $p['many']];
+        put("$base.php", fill(<<<'PHP'
 <?php
 
-namespace App\Models;
+namespace App\Filament\Resources;
 
-use Illuminate\Database\Eloquent\Factories\HasFactory;
-use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use App\Filament\Resources\__MODEL__Resource\Pages;
+use App\Filament\Resources\__MODEL__Resource\RelationManagers;
+use App\Models\__MODEL__;
+use Filament\Forms;
+use Filament\Forms\Form;
+use Filament\Resources\Resource;
+use Filament\Tables;
+use Filament\Tables\Table;
 
-class Subject extends Model
+class __MODEL__Resource extends Resource
 {
-    use HasFactory;
+    protected static ?string $model = __MODEL__::class;
 
-    protected $fillable = ['name', 'code', 'duration', 'description'];
+    protected static ?string $navigationIcon = 'heroicon-o-rectangle-stack';
 
-    public function students(): BelongsToMany
+    protected static ?int $navigationSort = __SORT__;
+
+    protected static ?string $slug = '__SLUG__';
+
+    protected static ?string $modelLabel = '__ONELABEL__';
+
+    protected static ?string $pluralModelLabel = '__MANYLABEL__';
+
+    protected static ?string $navigationLabel = '__MANYLABEL__';
+
+    public static function form(Form $form): Form
     {
-        return $this->belongsToMany(Student::class, 'student_subject')->withTimestamps();
+        return $form->schema([
+            __FORM__
+        ]);
+    }
+
+    public static function table(Table $table): Table
+    {
+        return $table
+            ->columns([
+                __COLUMNS____COUNTS__
+            ])
+            ->headerActions([
+                Tables\Actions\Action::make('pdf')
+                    ->label('Print to PDF')
+                    ->icon('heroicon-o-printer')
+                    ->color('gray')
+                    ->url(fn () => route('export.list', ['panel' => '__KEY__', 'format' => 'pdf']))
+                    ->openUrlInNewTab(),
+                Tables\Actions\Action::make('excel')
+                    ->label('Export to Excel')
+                    ->icon('heroicon-o-table-cells')
+                    ->color('success')
+                    ->url(fn () => route('export.list', ['panel' => '__KEY__', 'format' => 'xlsx'])),
+            ])
+            ->actions([
+                Tables\Actions\ViewAction::make(),
+                Tables\Actions\EditAction::make(),
+                Tables\Actions\DeleteAction::make(),
+            ])
+            ->bulkActions([
+                Tables\Actions\BulkActionGroup::make([
+                    Tables\Actions\DeleteBulkAction::make(),
+                ]),
+            ]);
+    }
+
+    public static function getRelations(): array
+    {
+        return [
+            __MANAGERS__
+        ];
+    }
+
+    public static function getPages(): array
+    {
+        return [
+            'index'  => Pages\List__MANY__::route('/'),
+            'create' => Pages\Create__MODEL__::route('/create'),
+            'view'   => Pages\View__MODEL__::route('/{record}'),
+            'edit'   => Pages\Edit__MODEL__::route('/{record}/edit'),
+        ];
     }
 }
-'@
+PHP, $common + ['__SORT__' => (string) ($i + 1), '__SLUG__' => str_replace('_', '-', $p['many']), '__ONELABEL__' => words($p['one']),
+      '__MANYLABEL__' => words($p['many']), '__FORM__' => formFields($p), '__COLUMNS__' => columns($p), '__COUNTS__' => $counts,
+      '__MANAGERS__' => implode("\n            ", $managers)]));
 
-    # ---------- 6. Export class, controller, PDF view, routes ----------
-    Write-File 'app\Exports\ArrayExport.php' @'
+        // ---- pages
+        $page = function (string $class, string $parent, string $body) use ($base, $Model) {
+            put("$base/Pages/$class.php", fill(<<<'PHP'
+<?php
+
+namespace App\Filament\Resources\__MODEL__Resource\Pages;
+
+use App\Filament\Resources\__MODEL__Resource;
+use Filament\Actions;
+use Filament\Resources\Pages\__PARENT__;
+
+class __CLASS__ extends __PARENT__
+{
+    protected static string $resource = __MODEL__Resource::class;
+__BODY__}
+PHP, ['__MODEL__' => $Model, '__CLASS__' => $class, '__PARENT__' => $parent, '__BODY__' => $body]));
+        };
+        $header = fn (string $items) => "\n    protected function getHeaderActions(): array\n    {\n        return [\n$items        ];\n    }\n";
+        $page("List$Many", 'ListRecords', $header("            Actions\\CreateAction::make(),\n"));
+        $page("Create$Model", 'CreateRecord', '');
+        $page("Edit$Model", 'EditRecord', $header("            Actions\\ViewAction::make(),\n            Actions\\DeleteAction::make(),\n"));
+
+        // view page: one PDF + Excel pair per connection (or the record itself if none)
+        $targets = $rels ? array_map(fn ($r) => [$P[$r['other']]['many'], count($rels) > 1 ? $r['title'] . ': ' : ''], $rels) : [['details', '']];
+        $buttons = "            Actions\\EditAction::make(),\n";
+        foreach ($targets as [$t, $prefix]) {
+            foreach (['pdf' => ['Print to PDF', 'heroicon-o-printer', 'gray'], 'xlsx' => ['Export to Excel', 'heroicon-o-table-cells', 'success']] as $fmt => [$label, $icon, $color]) {
+                $buttons .= "            Actions\\Action::make('{$fmt}_{$t}')\n"
+                    . '                ->label(' . q($prefix . $label) . ")\n"
+                    . "                ->icon('$icon')\n"
+                    . "                ->color('$color')\n"
+                    . "                ->url(fn () => route('export.record', ['panel' => '{$p['many']}', 'id' => \$this->record->getKey(), 'target' => '$t', 'format' => '$fmt']))"
+                    . ($fmt === 'pdf' ? "\n                ->openUrlInNewTab()" : '') . ",\n";
+            }
+        }
+        $page("View$Model", 'ViewRecord', $header($buttons));
+
+        // ---- relation managers
+        foreach ($rels as $r) {
+            $o = $P[$r['other']];
+            $class = studly($o['many']) . 'RelationManager';
+            $search = $o['title'] ?: ['id'];
+            put("$base/RelationManagers/$class.php", fill(<<<'PHP'
+<?php
+
+namespace App\Filament\Resources\__MODEL__Resource\RelationManagers;
+
+use Filament\Resources\RelationManagers\RelationManager;
+use Filament\Tables;
+use Filament\Tables\Table;
+
+class __CLASS__ extends RelationManager
+{
+    protected static string $relationship = '__REL__';
+
+    protected static ?string $title = __TITLE__;
+
+    // allow attach/detach on the View page too
+    public function isReadOnly(): bool
+    {
+        return false;
+    }
+
+    public function table(Table $table): Table
+    {
+        return $table
+            ->recordTitleAttribute('__FIRST__')
+            ->recordTitle(fn ($record) => $record->display_name)
+            ->columns([
+                __COLUMNS__
+            ])
+            ->headerActions([
+                Tables\Actions\AttachAction::make()
+                    ->label(__ATTACH__)
+                    ->preloadRecordSelect()
+                    ->multiple()
+                    ->recordSelectSearchColumns([__SEARCH__]),
+            ])
+            ->actions([
+                Tables\Actions\DetachAction::make(),
+            ])
+            ->bulkActions([
+                Tables\Actions\BulkActionGroup::make([
+                    Tables\Actions\DetachBulkAction::make(),
+                ]),
+            ]);
+    }
+}
+PHP, ['__MODEL__' => $Model, '__CLASS__' => $class, '__REL__' => lcfirst(studly($o['many'])), '__TITLE__' => q($r['title']),
+      '__FIRST__' => $search[0], '__COLUMNS__' => columns($o), '__ATTACH__' => q('Attach ' . strtolower(words($o['one']))),
+      '__SEARCH__' => implode(', ', array_map('q', $search))]));
+        }
+
+        // ---- export config
+        $relCfg = [];
+        foreach ($rels as $r) $relCfg[$P[$r['other']]['many']] = ['method' => lcfirst(studly($P[$r['other']]['many'])), 'title' => $r['title']];
+        $config[$p['many']] = [
+            'model' => "App\\Models\\$Model", 'one' => words($p['one']), 'many' => words($p['many']),
+            'fields' => array_column($p['fields'], 'label', 'name'),
+            'title' => $p['title'], 'long' => array_column(array_filter($p['fields'], fn ($f) => $f['type'] === 'textarea'), 'name'),
+            'relations' => $relCfg,
+        ];
+    }
+
+    put('config/panels.php', "<?php\n\nreturn " . q($config) . ";\n");
+
+    put('app/Exports/ArrayExport.php', <<<'PHP'
 <?php
 
 namespace App\Exports;
@@ -257,21 +617,49 @@ class ArrayExport implements FromArray, WithHeadings, ShouldAutoSize
         return $this->headings;
     }
 }
-'@
+PHP . "\n");
 
-    Write-File 'app\Http\Controllers\ExportController.php' @'
+    put('app/Http/Controllers/ExportController.php', <<<'PHP'
 <?php
 
 namespace App\Http\Controllers;
 
 use App\Exports\ArrayExport;
-use App\Models\Student;
-use App\Models\Subject;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Maatwebsite\Excel\Facades\Excel;
 
 class ExportController extends Controller
 {
+    private function panel(string $key): array
+    {
+        $panel = config("panels.$key");
+        abort_unless($panel, 404);
+
+        return $panel;
+    }
+
+    private function cell($value): string
+    {
+        if ($value instanceof \DateTimeInterface) {
+            return $value->format('Y-m-d');
+        }
+        if (is_bool($value)) {
+            return $value ? 'Yes' : 'No';
+        }
+
+        return (string) $value;
+    }
+
+    private function row($record, array $panel): array
+    {
+        return array_map(fn ($name) => $this->cell($record->{$name}), array_keys($panel['fields']));
+    }
+
+    private function sorted($records)
+    {
+        return $records->sortBy('display_name', SORT_NATURAL | SORT_FLAG_CASE)->values();
+    }
+
     private function respond(string $format, string $title, array $headings, array $rows, string $file, ?string $subtitle = null)
     {
         if ($format === 'xlsx') {
@@ -283,63 +671,65 @@ class ExportController extends Controller
             ->download($file . '.pdf');
     }
 
-    // List of all students
-    public function students(string $format)
+    // List of all records in a panel
+    public function list(string $panel, string $format)
     {
-        $rows = Student::withCount('subjects')->orderBy('last_name')->get()
-            ->map(fn ($s) => [$s->first_name, $s->middle_name ?? '', $s->last_name, $s->program, $s->subjects_count])
+        $cfg = $this->panel($panel);
+        $methods = array_column($cfg['relations'], 'method');
+        $headings = array_values($cfg['fields']);
+        foreach (array_keys($cfg['relations']) as $key) {
+            $headings[] = config("panels.$key.many");
+        }
+
+        $rows = $this->sorted($cfg['model']::withCount($methods)->get())
+            ->map(function ($record) use ($cfg) {
+                $row = $this->row($record, $cfg);
+                foreach (array_keys($cfg['relations']) as $key) {
+                    $row[] = $record->{$key . '_count'};
+                }
+
+                return $row;
+            })
             ->all();
 
-        return $this->respond($format, 'Students', ['First Name', 'Middle Name', 'Last Name', 'Program / Course', 'Subjects Enrolled'], $rows, 'students');
+        return $this->respond($format, $cfg['many'], $headings, $rows, $panel);
     }
 
-    // List of all subjects
-    public function subjects(string $format)
+    // One record -> only its connected records (or its own details)
+    public function record(string $panel, int $id, string $target, string $format)
     {
-        $rows = Subject::withCount('students')->orderBy('name')->get()
-            ->map(fn ($s) => [$s->code, $s->name, $s->duration, $s->description ?? '', $s->students_count])
+        $cfg = $this->panel($panel);
+        $record = $cfg['model']::findOrFail($id);
+        $subtitle = $cfg['one'] . ': ' . $record->display_name;
+
+        if ($target === 'details') {
+            $rows = [];
+            foreach ($cfg['fields'] as $name => $label) {
+                $rows[] = [$label, $this->cell($record->{$name})];
+            }
+
+            return $this->respond($format, $cfg['one'] . ' Details', ['Field', 'Value'], $rows, "$panel-$id", $subtitle);
+        }
+
+        abort_unless(isset($cfg['relations'][$target]), 404);
+        $relation = $cfg['relations'][$target];
+        $other = $this->panel($target);
+
+        $extra = array_diff(array_keys($cfg['fields']), $cfg['title'], $cfg['long']);
+        foreach (array_slice($extra, 0, 3) as $name) {
+            $subtitle .= ' | ' . $cfg['fields'][$name] . ': ' . $this->cell($record->{$name});
+        }
+
+        $rows = $this->sorted($record->{$relation['method']}()->get())
+            ->map(fn ($r) => $this->row($r, $other))
             ->all();
 
-        return $this->respond($format, 'Subjects', ['Code', 'Subject Name', 'Duration', 'Description', 'Students Enrolled'], $rows, 'subjects');
-    }
-
-    // One student -> only their registered subjects
-    public function student(Student $student, string $format)
-    {
-        $rows = $student->subjects()->orderBy('name')->get()
-            ->map(fn ($s) => [$s->code, $s->name, $s->duration, $s->description ?? ''])
-            ->all();
-
-        return $this->respond(
-            $format,
-            'Registered Subjects',
-            ['Code', 'Subject Name', 'Duration', 'Description'],
-            $rows,
-            'student-' . $student->id . '-subjects',
-            'Student: ' . $student->full_name . ' | Program: ' . $student->program
-        );
-    }
-
-    // One subject -> only its enrolled students
-    public function subject(Subject $subject, string $format)
-    {
-        $rows = $subject->students()->orderBy('last_name')->get()
-            ->map(fn ($s) => [$s->first_name, $s->middle_name ?? '', $s->last_name, $s->program])
-            ->all();
-
-        return $this->respond(
-            $format,
-            'Enrolled Students',
-            ['First Name', 'Middle Name', 'Last Name', 'Program / Course'],
-            $rows,
-            'subject-' . $subject->code . '-students',
-            'Subject: ' . $subject->code . ' - ' . $subject->name . ' (' . $subject->duration . ')'
-        );
+        return $this->respond($format, $relation['title'], array_values($other['fields']), $rows, "$panel-$id-$target", $subtitle);
     }
 }
-'@
+PHP . "\n");
 
-    Write-File 'resources\views\pdf\report.blade.php' @'
+    put('resources/views/pdf/report.blade.php', <<<'PHP'
 <!DOCTYPE html>
 <html>
 <head>
@@ -383,486 +773,56 @@ class ExportController extends Controller
     </table>
 </body>
 </html>
-'@
+PHP . "\n");
 
-    $routes = @'
-
+    file_put_contents('routes/web.php', "\n" . <<<'PHP'
 // ---- Exports (PDF / Excel) ----
 Route::get('/login', fn () => redirect('/admin/login'))->name('login');
 
 Route::middleware('auth')->prefix('export')->name('export.')->group(function () {
-    Route::get('students/{format}', [\App\Http\Controllers\ExportController::class, 'students'])->name('students')->whereIn('format', ['pdf', 'xlsx']);
-    Route::get('subjects/{format}', [\App\Http\Controllers\ExportController::class, 'subjects'])->name('subjects')->whereIn('format', ['pdf', 'xlsx']);
-    Route::get('students/{student}/{format}', [\App\Http\Controllers\ExportController::class, 'student'])->name('student')->whereIn('format', ['pdf', 'xlsx']);
-    Route::get('subjects/{subject}/{format}', [\App\Http\Controllers\ExportController::class, 'subject'])->name('subject')->whereIn('format', ['pdf', 'xlsx']);
+    Route::get('{panel}/{format}', [\App\Http\Controllers\ExportController::class, 'list'])->name('list')->whereIn('format', ['pdf', 'xlsx']);
+    Route::get('{panel}/{id}/{target}/{format}', [\App\Http\Controllers\ExportController::class, 'record'])->name('record')->whereNumber('id')->whereIn('format', ['pdf', 'xlsx']);
 });
-'@
-    [System.IO.File]::AppendAllText((Join-Path (Get-Location).Path 'routes\web.php'), $routes, (New-Object System.Text.UTF8Encoding($false)))
+PHP . "\n", FILE_APPEND);
 
-    # ---------- 7. Filament: Student resource ----------
-    Write-File 'app\Filament\Resources\StudentResource.php' @'
-<?php
+    // ---- dashboard widgets
+    $widget = fn (string $class, string $code) => put("app/Filament/Widgets/$class.php", "<?php\n\nnamespace App\\Filament\\Widgets;\n\n$code\n");
 
-namespace App\Filament\Resources;
+    $stats = [];
+    foreach ($P as $p) $stats[] = "Stat::make(" . q('Total ' . words($p['many'])) . ", \\App\\Models\\" . studly($p['one']) . "::count()),";
+    $widget('TotalsOverview', fill(<<<'PHP'
+use Filament\Widgets\StatsOverviewWidget;
+use Filament\Widgets\StatsOverviewWidget\Stat;
 
-use App\Filament\Resources\StudentResource\Pages;
-use App\Filament\Resources\StudentResource\RelationManagers;
-use App\Models\Student;
-use Filament\Forms;
-use Filament\Forms\Form;
-use Filament\Resources\Resource;
-use Filament\Tables;
-use Filament\Tables\Table;
-
-class StudentResource extends Resource
+class TotalsOverview extends StatsOverviewWidget
 {
-    protected static ?string $model = Student::class;
+    protected static ?int $sort = 1;
 
-    protected static ?string $navigationIcon = 'heroicon-o-academic-cap';
-
-    public static function form(Form $form): Form
-    {
-        return $form->schema([
-            Forms\Components\TextInput::make('first_name')->required()->maxLength(255),
-            Forms\Components\TextInput::make('middle_name')->maxLength(255),
-            Forms\Components\TextInput::make('last_name')->required()->maxLength(255),
-            Forms\Components\TextInput::make('program')->label('Program / Course')->required()->maxLength(255),
-        ]);
-    }
-
-    public static function table(Table $table): Table
-    {
-        return $table
-            ->columns([
-                Tables\Columns\TextColumn::make('first_name')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('middle_name')->searchable(),
-                Tables\Columns\TextColumn::make('last_name')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('program')->label('Program / Course')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('subjects_count')->counts('subjects')->label('Subjects')->badge()->sortable(),
-            ])
-            ->headerActions([
-                Tables\Actions\Action::make('pdf')
-                    ->label('Print to PDF')
-                    ->icon('heroicon-o-printer')
-                    ->color('gray')
-                    ->url(fn () => route('export.students', ['format' => 'pdf']))
-                    ->openUrlInNewTab(),
-                Tables\Actions\Action::make('excel')
-                    ->label('Export to Excel')
-                    ->icon('heroicon-o-table-cells')
-                    ->color('success')
-                    ->url(fn () => route('export.students', ['format' => 'xlsx'])),
-            ])
-            ->actions([
-                Tables\Actions\ViewAction::make(),
-                Tables\Actions\EditAction::make(),
-                Tables\Actions\DeleteAction::make(),
-            ])
-            ->bulkActions([
-                Tables\Actions\BulkActionGroup::make([
-                    Tables\Actions\DeleteBulkAction::make(),
-                ]),
-            ]);
-    }
-
-    public static function getRelations(): array
+    protected function getStats(): array
     {
         return [
-            RelationManagers\SubjectsRelationManager::class,
-        ];
-    }
-
-    public static function getPages(): array
-    {
-        return [
-            'index'  => Pages\ListStudents::route('/'),
-            'create' => Pages\CreateStudent::route('/create'),
-            'view'   => Pages\ViewStudent::route('/{record}'),
-            'edit'   => Pages\EditStudent::route('/{record}/edit'),
+            __STATS__
         ];
     }
 }
-'@
-
-    Write-File 'app\Filament\Resources\StudentResource\Pages\ListStudents.php' @'
-<?php
-
-namespace App\Filament\Resources\StudentResource\Pages;
-
-use App\Filament\Resources\StudentResource;
-use Filament\Actions;
-use Filament\Resources\Pages\ListRecords;
-
-class ListStudents extends ListRecords
-{
-    protected static string $resource = StudentResource::class;
-
-    protected function getHeaderActions(): array
-    {
-        return [Actions\CreateAction::make()];
-    }
-}
-'@
-
-    Write-File 'app\Filament\Resources\StudentResource\Pages\CreateStudent.php' @'
-<?php
-
-namespace App\Filament\Resources\StudentResource\Pages;
-
-use App\Filament\Resources\StudentResource;
-use Filament\Resources\Pages\CreateRecord;
-
-class CreateStudent extends CreateRecord
-{
-    protected static string $resource = StudentResource::class;
-}
-'@
-
-    Write-File 'app\Filament\Resources\StudentResource\Pages\EditStudent.php' @'
-<?php
-
-namespace App\Filament\Resources\StudentResource\Pages;
-
-use App\Filament\Resources\StudentResource;
-use Filament\Actions;
-use Filament\Resources\Pages\EditRecord;
-
-class EditStudent extends EditRecord
-{
-    protected static string $resource = StudentResource::class;
-
-    protected function getHeaderActions(): array
-    {
-        return [
-            Actions\ViewAction::make(),
-            Actions\DeleteAction::make(),
-        ];
-    }
-}
-'@
-
-    Write-File 'app\Filament\Resources\StudentResource\Pages\ViewStudent.php' @'
-<?php
-
-namespace App\Filament\Resources\StudentResource\Pages;
-
-use App\Filament\Resources\StudentResource;
-use Filament\Actions;
-use Filament\Resources\Pages\ViewRecord;
-
-class ViewStudent extends ViewRecord
-{
-    protected static string $resource = StudentResource::class;
-
-    protected function getHeaderActions(): array
-    {
-        return [
-            Actions\EditAction::make(),
-            Actions\Action::make('pdf')
-                ->label('Print to PDF')
-                ->icon('heroicon-o-printer')
-                ->color('gray')
-                ->url(fn () => route('export.student', ['student' => $this->record, 'format' => 'pdf']))
-                ->openUrlInNewTab(),
-            Actions\Action::make('excel')
-                ->label('Export to Excel')
-                ->icon('heroicon-o-table-cells')
-                ->color('success')
-                ->url(fn () => route('export.student', ['student' => $this->record, 'format' => 'xlsx'])),
-        ];
-    }
-}
-'@
-
-    Write-File 'app\Filament\Resources\StudentResource\RelationManagers\SubjectsRelationManager.php' @'
-<?php
-
-namespace App\Filament\Resources\StudentResource\RelationManagers;
-
-use Filament\Resources\RelationManagers\RelationManager;
-use Filament\Tables;
-use Filament\Tables\Table;
-
-class SubjectsRelationManager extends RelationManager
-{
-    protected static string $relationship = 'subjects';
-
-    protected static ?string $title = 'Registered Subjects';
-
-    // allow attach/detach on the View page too
-    public function isReadOnly(): bool
-    {
-        return false;
-    }
-
-    public function table(Table $table): Table
-    {
-        return $table
-            ->recordTitleAttribute('name')
-            ->columns([
-                Tables\Columns\TextColumn::make('code')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('name')->label('Subject Name')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('duration'),
-                Tables\Columns\TextColumn::make('description')->limit(50),
-            ])
-            ->headerActions([
-                Tables\Actions\AttachAction::make()
-                    ->label('Attach subject')
-                    ->preloadRecordSelect()
-                    ->multiple()
-                    ->recordSelectSearchColumns(['name', 'code']),
-            ])
-            ->actions([
-                Tables\Actions\DetachAction::make(),
-            ])
-            ->bulkActions([
-                Tables\Actions\BulkActionGroup::make([
-                    Tables\Actions\DetachBulkAction::make(),
-                ]),
-            ]);
-    }
-}
-'@
-
-    # ---------- 8. Filament: Subject resource ----------
-    Write-File 'app\Filament\Resources\SubjectResource.php' @'
-<?php
-
-namespace App\Filament\Resources;
-
-use App\Filament\Resources\SubjectResource\Pages;
-use App\Filament\Resources\SubjectResource\RelationManagers;
-use App\Models\Subject;
-use Filament\Forms;
-use Filament\Forms\Form;
-use Filament\Resources\Resource;
-use Filament\Tables;
-use Filament\Tables\Table;
-
-class SubjectResource extends Resource
-{
-    protected static ?string $model = Subject::class;
-
-    protected static ?string $navigationIcon = 'heroicon-o-book-open';
-
-    public static function form(Form $form): Form
-    {
-        return $form->schema([
-            Forms\Components\TextInput::make('name')->label('Subject Name')->required()->maxLength(255),
-            Forms\Components\TextInput::make('code')->label('Subject Code')->required()->maxLength(50)->unique(ignoreRecord: true),
-            Forms\Components\TextInput::make('duration')->required()->maxLength(255)->placeholder('e.g. 1 semester / 54 hours'),
-            Forms\Components\Textarea::make('description')->rows(4)->columnSpanFull(),
-        ]);
-    }
-
-    public static function table(Table $table): Table
-    {
-        return $table
-            ->columns([
-                Tables\Columns\TextColumn::make('code')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('name')->label('Subject Name')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('duration')->sortable(),
-                Tables\Columns\TextColumn::make('description')->limit(40),
-                Tables\Columns\TextColumn::make('students_count')->counts('students')->label('Students')->badge()->sortable(),
-            ])
-            ->headerActions([
-                Tables\Actions\Action::make('pdf')
-                    ->label('Print to PDF')
-                    ->icon('heroicon-o-printer')
-                    ->color('gray')
-                    ->url(fn () => route('export.subjects', ['format' => 'pdf']))
-                    ->openUrlInNewTab(),
-                Tables\Actions\Action::make('excel')
-                    ->label('Export to Excel')
-                    ->icon('heroicon-o-table-cells')
-                    ->color('success')
-                    ->url(fn () => route('export.subjects', ['format' => 'xlsx'])),
-            ])
-            ->actions([
-                Tables\Actions\ViewAction::make(),
-                Tables\Actions\EditAction::make(),
-                Tables\Actions\DeleteAction::make(),
-            ])
-            ->bulkActions([
-                Tables\Actions\BulkActionGroup::make([
-                    Tables\Actions\DeleteBulkAction::make(),
-                ]),
-            ]);
-    }
-
-    public static function getRelations(): array
-    {
-        return [
-            RelationManagers\StudentsRelationManager::class,
-        ];
-    }
-
-    public static function getPages(): array
-    {
-        return [
-            'index'  => Pages\ListSubjects::route('/'),
-            'create' => Pages\CreateSubject::route('/create'),
-            'view'   => Pages\ViewSubject::route('/{record}'),
-            'edit'   => Pages\EditSubject::route('/{record}/edit'),
-        ];
-    }
-}
-'@
-
-    Write-File 'app\Filament\Resources\SubjectResource\Pages\ListSubjects.php' @'
-<?php
-
-namespace App\Filament\Resources\SubjectResource\Pages;
-
-use App\Filament\Resources\SubjectResource;
-use Filament\Actions;
-use Filament\Resources\Pages\ListRecords;
-
-class ListSubjects extends ListRecords
-{
-    protected static string $resource = SubjectResource::class;
-
-    protected function getHeaderActions(): array
-    {
-        return [Actions\CreateAction::make()];
-    }
-}
-'@
-
-    Write-File 'app\Filament\Resources\SubjectResource\Pages\CreateSubject.php' @'
-<?php
-
-namespace App\Filament\Resources\SubjectResource\Pages;
-
-use App\Filament\Resources\SubjectResource;
-use Filament\Resources\Pages\CreateRecord;
-
-class CreateSubject extends CreateRecord
-{
-    protected static string $resource = SubjectResource::class;
-}
-'@
-
-    Write-File 'app\Filament\Resources\SubjectResource\Pages\EditSubject.php' @'
-<?php
-
-namespace App\Filament\Resources\SubjectResource\Pages;
-
-use App\Filament\Resources\SubjectResource;
-use Filament\Actions;
-use Filament\Resources\Pages\EditRecord;
-
-class EditSubject extends EditRecord
-{
-    protected static string $resource = SubjectResource::class;
-
-    protected function getHeaderActions(): array
-    {
-        return [
-            Actions\ViewAction::make(),
-            Actions\DeleteAction::make(),
-        ];
-    }
-}
-'@
-
-    Write-File 'app\Filament\Resources\SubjectResource\Pages\ViewSubject.php' @'
-<?php
-
-namespace App\Filament\Resources\SubjectResource\Pages;
-
-use App\Filament\Resources\SubjectResource;
-use Filament\Actions;
-use Filament\Resources\Pages\ViewRecord;
-
-class ViewSubject extends ViewRecord
-{
-    protected static string $resource = SubjectResource::class;
-
-    protected function getHeaderActions(): array
-    {
-        return [
-            Actions\EditAction::make(),
-            Actions\Action::make('pdf')
-                ->label('Print to PDF')
-                ->icon('heroicon-o-printer')
-                ->color('gray')
-                ->url(fn () => route('export.subject', ['subject' => $this->record, 'format' => 'pdf']))
-                ->openUrlInNewTab(),
-            Actions\Action::make('excel')
-                ->label('Export to Excel')
-                ->icon('heroicon-o-table-cells')
-                ->color('success')
-                ->url(fn () => route('export.subject', ['subject' => $this->record, 'format' => 'xlsx'])),
-        ];
-    }
-}
-'@
-
-    Write-File 'app\Filament\Resources\SubjectResource\RelationManagers\StudentsRelationManager.php' @'
-<?php
-
-namespace App\Filament\Resources\SubjectResource\RelationManagers;
-
-use Filament\Resources\RelationManagers\RelationManager;
-use Filament\Tables;
-use Filament\Tables\Table;
-
-class StudentsRelationManager extends RelationManager
-{
-    protected static string $relationship = 'students';
-
-    protected static ?string $title = 'Enrolled Students';
-
-    public function isReadOnly(): bool
-    {
-        return false;
-    }
-
-    public function table(Table $table): Table
-    {
-        return $table
-            ->recordTitleAttribute('first_name')
-            ->recordTitle(fn ($record) => $record->full_name)
-            ->columns([
-                Tables\Columns\TextColumn::make('first_name')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('middle_name')->searchable(),
-                Tables\Columns\TextColumn::make('last_name')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('program')->label('Program / Course'),
-            ])
-            ->headerActions([
-                Tables\Actions\AttachAction::make()
-                    ->label('Attach student')
-                    ->preloadRecordSelect()
-                    ->multiple()
-                    ->recordSelectSearchColumns(['first_name', 'middle_name', 'last_name']),
-            ])
-            ->actions([
-                Tables\Actions\DetachAction::make(),
-            ])
-            ->bulkActions([
-                Tables\Actions\BulkActionGroup::make([
-                    Tables\Actions\DetachBulkAction::make(),
-                ]),
-            ]);
-    }
-}
-'@
-
-    # ---------- 9. Dashboard widgets ----------
-    Write-File 'app\Filament\Widgets\SubjectEnrollmentChart.php' @'
-<?php
-
-namespace App\Filament\Widgets;
-
-use App\Models\Subject;
+PHP, ['__STATS__' => implode("\n            ", $stats)]));
+
+    foreach ($spec['links'] as $k => $l) {
+        $A = $P[$l['a']]; $B = $P[$l['b']];
+        $AM = studly($A['one']); $BM = studly($B['one']);
+        $vars = ['__A__' => $AM, '__B__' => $BM, '__RELA__' => lcfirst(studly($A['many'])), '__RELB__' => lcfirst(studly($B['many'])),
+                 '__COUNT__' => $A['many'] . '_count', '__AMANY__' => words($A['many']), '__BMANY__' => words($B['many']),
+                 '__BONE__' => words($B['one']), '__N__' => (string) ($k + 1)];
+
+        $widget("Link" . ($k + 1) . "BarChart", fill(<<<'PHP'
+use App\Models\__B__;
 use Filament\Widgets\ChartWidget;
 
-class SubjectEnrollmentChart extends ChartWidget
+class Link__N__BarChart extends ChartWidget
 {
-    protected static ?string $heading = 'Students enrolled per subject';
+    protected static ?string $heading = '__AMANY__ per __BONE__';
 
-    protected static ?int $sort = 2;
+    protected static ?int $sort = __SORT__;
 
     protected int|string|array $columnSpan = 'full';
 
@@ -873,17 +833,17 @@ class SubjectEnrollmentChart extends ChartWidget
 
     protected function getData(): array
     {
-        $subjects = Subject::withCount('students')->orderBy('name')->get();
+        $records = __B__::withCount('__RELA__')->get();
 
         return [
             'datasets' => [
                 [
-                    'label' => 'Enrolled students',
-                    'data' => $subjects->pluck('students_count')->all(),
+                    'label' => '__AMANY__',
+                    'data' => $records->pluck('__COUNT__')->all(),
                     'backgroundColor' => '#f59e0b',
                 ],
             ],
-            'labels' => $subjects->map(fn ($s) => $s->code . ' - ' . $s->name)->all(),
+            'labels' => $records->pluck('display_name')->all(),
         ];
     }
 
@@ -895,21 +855,17 @@ class SubjectEnrollmentChart extends ChartWidget
         ];
     }
 }
-'@
+PHP, $vars + ['__SORT__' => (string) (10 + $k * 2)]));
 
-    Write-File 'app\Filament\Widgets\EnrollmentStatusChart.php' @'
-<?php
-
-namespace App\Filament\Widgets;
-
-use App\Models\Student;
+        $widget("Link" . ($k + 1) . "PieChart", fill(<<<'PHP'
+use App\Models\__A__;
 use Filament\Widgets\ChartWidget;
 
-class EnrollmentStatusChart extends ChartWidget
+class Link__N__PieChart extends ChartWidget
 {
-    protected static ?string $heading = 'Students taking classes vs. no subjects';
+    protected static ?string $heading = '__AMANY__ with vs. without __BMANY__';
 
-    protected static ?int $sort = 3;
+    protected static ?int $sort = __SORT__;
 
     protected static ?string $maxHeight = '300px';
 
@@ -924,30 +880,109 @@ class EnrollmentStatusChart extends ChartWidget
             'datasets' => [
                 [
                     'data' => [
-                        Student::has('subjects')->count(),
-                        Student::doesntHave('subjects')->count(),
+                        __A__::has('__RELB__')->count(),
+                        __A__::doesntHave('__RELB__')->count(),
                     ],
                     'backgroundColor' => ['#10b981', '#f59e0b'],
                 ],
             ],
-            'labels' => ['Enrolled (1+ subjects)', 'Not enrolled (0 subjects)'],
+            'labels' => ['With __BMANY__', 'Without __BMANY__'],
         ];
     }
 
     protected function getOptions(): array
     {
         return [
-            'scales' => [
-                'x' => ['display' => false],
-                'y' => ['display' => false],
-            ],
+            'scales' => ['x' => ['display' => false], 'y' => ['display' => false]],
         ];
     }
 }
+PHP, $vars + ['__SORT__' => (string) (11 + $k * 2)]));
+    }
+}
+
+// ------------------------------------------------------------ main
+[$mode, $file] = [$argv[1] ?? '', $argv[2] ?? ''];
+if ($mode === 'ask') {
+    do {
+        $spec = askSpec();
+        out();
+        out('=== Summary ===');
+        foreach ($spec['panels'] as $p) out(' * ' . words($p['many']) . ': ' . implode(', ', array_column($p['fields'], 'label')));
+        foreach ($spec['links'] as $l) out(' * ' . words($spec['panels'][$l['a']]['many']) . ' <-> ' . words($spec['panels'][$l['b']]['many']));
+    } while (!yes('Is this correct? (n = answer again)', true));
+    file_put_contents($file, json_encode($spec, JSON_PRETTY_PRINT));
+} elseif ($mode === 'build') {
+    build(json_decode(file_get_contents($file), true));
+    out('Panels generated.');
+} else {
+    fwrite(STDERR, "Usage: php gen.php ask|build spec.json\n");
+    exit(1);
+}
 '@
 
-    # ---------- 10. Migrate, admin user, clear caches, serve ----------
-    php artisan migrate --no-interaction; Check 'migrate'
+try {
+    if (-not (Test-Path $mysql)) { throw "mysql.exe not found at: $mysql" }
+    if ($dbName -notmatch '^\w+$') { throw "Database name may only contain letters, numbers and underscores." }
+
+    # ---------- 0. PHP extension pre-check (maatwebsite/excel + filament need these) ----------
+    $mods = php -m
+    foreach ($m in 'gd', 'zip', 'intl', 'fileinfo', 'mbstring') {
+        if ($mods -notcontains $m) { throw "PHP extension '$m' is missing. Run 'php --ini' to find php.ini, remove the ';' before extension=$m, and re-run." }
+    }
+
+    # ---------- 1. Ask for panels, fields and relationships ----------
+    $genFile  = Join-Path $env:TEMP 'panel-generator.php'
+    $specFile = Join-Path $env:TEMP 'panel-spec.json'
+    [System.IO.File]::WriteAllText($genFile, $generator, (New-Object System.Text.UTF8Encoding($false)))
+    php $genFile ask $specFile; Check 'panel questions'
+
+    # ---------- 2. Existing folder / database check ----------
+    if (Test-Path $appName) {
+        $confirm = Read-Host "Folder '$appName' already exists and will be DELETED. Continue? (y/N)"
+        if ($confirm -notmatch '^[yY]') { throw "Cancelled. Nothing was changed." }
+    }
+    & $mysql -u root -e "CREATE DATABASE IF NOT EXISTS $dbName;"; Check 'create database'
+    $tables = & $mysql -u root -N -e "SHOW TABLES FROM $dbName;"; Check 'read database'
+    $migrate = 'migrate'
+    if ($tables) {
+        $confirm = Read-Host "Database '$dbName' is not empty. ALL its tables will be DROPPED. Continue? (y/N)"
+        if ($confirm -notmatch '^[yY]') { throw "Cancelled. Re-run and use a new database name." }
+        $migrate = 'migrate:fresh'
+    }
+    if (Test-Path $appName) { Remove-Item -Recurse -Force $appName }
+
+    # ---------- 3. Laravel 10 ----------
+    composer create-project "laravel/laravel:^10.0" $appName --no-interaction --prefer-dist --no-scripts; Check 'create-project'
+    Set-Location $appName
+    composer config --no-interaction audit.block-insecure false
+    composer install --no-interaction --prefer-dist; Check 'composer install'
+    if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+    php artisan key:generate --ansi; Check 'key:generate'
+
+    # ---------- 4. Filament 3 + export packages ----------
+    composer require "filament/filament:3.*" -W --prefer-dist --no-interaction; Check 'filament'
+    composer require "maatwebsite/excel:3.1.*" "barryvdh/laravel-dompdf:2.*" -W --prefer-dist --no-interaction; Check 'excel/pdf packages'
+    php artisan filament:install --panels --no-interaction; Check 'filament:install'
+
+    # ---------- 5. .env + timezone ----------
+    $envLines = Get-Content .env | ForEach-Object {
+        $_ -replace '^#?\s*DB_CONNECTION=.*', 'DB_CONNECTION=mysql' `
+           -replace '^#?\s*DB_DATABASE=.*', "DB_DATABASE=$dbName" `
+           -replace '^#?\s*DB_USERNAME=.*', 'DB_USERNAME=root' `
+           -replace '^#?\s*DB_PASSWORD=.*', 'DB_PASSWORD='
+    }
+    if (-not ($envLines -match '^DB_DATABASE=')) { $envLines += "DB_DATABASE=$dbName" }
+    $envLines | Set-Content .env
+    $cfg = [System.IO.File]::ReadAllText((Join-Path (Get-Location).Path 'config\app.php'))
+    $cfg = $cfg -replace "'timezone' => 'UTC'", "'timezone' => 'Asia/Manila'"
+    Write-File 'config\app.php' $cfg
+
+    # ---------- 6. Generate migrations, models, panels, exports, widgets ----------
+    php $genFile build $specFile; Check 'generate panels'
+
+    # ---------- 7. Migrate, admin user, clear caches, serve ----------
+    php artisan $migrate --no-interaction; Check 'migrate'
     php artisan make:filament-user --name="Admin" --email="$adminEmail" --password="$adminPass"; Check 'make:filament-user'
     php artisan optimize:clear | Out-Null
 
